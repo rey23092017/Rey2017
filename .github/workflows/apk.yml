@@ -1,0 +1,27 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ManiraM-1/spacejump
+          ref: main
+          fetch-depth: 0
+          path: app-src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: |
+          cd app-src
+          git checkout 702d587
+          git apply ../telugu.patch
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpaceJump-test-apk
+          path: app-src/app/build/outputs/apk/release/app-release.apk
