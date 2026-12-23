@@ -1,1 +1,647 @@
-
+diff --git a/.github/workflows/build-apk.yml b/.github/workflows/build-apk.yml
+index 66d8e98..839051d 100644
+--- a/.github/workflows/build-apk.yml
++++ b/.github/workflows/build-apk.yml
+@@ -51,6 +51,13 @@ jobs:
+           chmod +x gradlew
+           ./gradlew testDebugUnitTest assembleRelease --stacktrace
+ 
++      - name: Upload test APK (no signing key set)
++        if: env.SIGNING_KEYSTORE_PATH == ''
++        uses: actions/upload-artifact@v4
++        with:
++          name: SpaceJump-test-apk
++          path: app/build/outputs/apk/release/app-release.apk
++
+       - name: Name the APK
+         if: env.SIGNING_KEYSTORE_PATH != ''
+         run: cp app/build/outputs/apk/release/app-release.apk "SpaceJump-${{ github.run_number }}.apk"
+diff --git a/app/src/main/java/com/spacejump/app/agent/Guard.kt b/app/src/main/java/com/spacejump/app/agent/Guard.kt
+index 3b880af..c9f9513 100644
+--- a/app/src/main/java/com/spacejump/app/agent/Guard.kt
++++ b/app/src/main/java/com/spacejump/app/agent/Guard.kt
+@@ -13,20 +13,24 @@ object Guard {
+         "pay", "pay now", "buy", "buy now", "purchase", "checkout", "check out", "place order", "confirm order",
+         "transfer", "send money", "donate", "subscribe", "recharge", "proceed to pay", "book now",
+         "confirm booking", "upgrade", "add money",
++        "చెల్లించు", "చెల్లించండి", "కొనండి", "కొనుగోలు", "డబ్బు పంపండి",
+     ).map { Words.of(it) }
+ 
+     private val outgoing = listOf(
+         "send", "post", "publish", "tweet", "reply", "comment", "submit", "upload", "share post",
++        "పంపు", "పంపండి", "పంపించు", "పంపించండి", "పోస్ట్",
+     ).map { Words.of(it) }
+ 
+     /** Starting a call reaches another person, like sending a message. */
+     private val calling = listOf(
+         "call", "voice call", "video call", "audio call", "dial", "start call", "call now",
++        "కాల్",
+     ).map { Words.of(it) }
+ 
+     private val destructive = listOf(
+         "delete", "remove", "uninstall", "erase", "clear all", "clear data", "reset", "block",
+         "unfollow", "sign out", "log out", "logout", "deactivate", "discard",
++        "తొలగించు", "తొలగించండి", "డిలీట్", "అన్‌ఇన్‌స్టాల్", "లాగ్ అవుట్",
+     ).map { Words.of(it) }
+ 
+     private val chatApps = setOf(
+@@ -118,7 +122,10 @@ object Guard {
+     private fun tapRisk(move: Move, screen: Screen): String? {
+         val target = screen.targetOf(move) ?: return null
+         if (target.editable || target.toggle) return null
+-        val nameWords = Words.of(target.name).takeIf { it.size <= LONGEST_BUTTON_NAME } ?: emptyList()
++        // A long name is mostly content, but a button's label starts with what it does.
++        val nameWords = Words.of(target.name).let {
++            if (it.size <= LONGEST_BUTTON_NAME) it else if (target.role == "button") it.take(3) else emptyList()
++        }
+         val refWords = Words.of(target.ref)
+         val hit = listOf(money, outgoing, calling, destructive).any { group ->
+             group.any { Words.containsPhrase(nameWords, it) || Words.containsPhrase(refWords, it) }
+diff --git a/app/src/main/java/com/spacejump/app/agent/Pilot.kt b/app/src/main/java/com/spacejump/app/agent/Pilot.kt
+index c7632da..1eb379e 100644
+--- a/app/src/main/java/com/spacejump/app/agent/Pilot.kt
++++ b/app/src/main/java/com/spacejump/app/agent/Pilot.kt
+@@ -109,6 +109,10 @@ class Pilot(
+         var waitingFix = false
+         /** Finish was refused once because the screen hadn't changed yet. */
+         var finishChecked = false
++        /** The model said it finished, but the last thing it did can't be seen to have worked. */
++        var unverified = false
++        /** Where this request's moves start in [history]. */
++        var from = 0
+         /** Other guesses the recognizer made for the latest sentence. */
+         var alsoHeard: List<String> = emptyList()
+         /** The model's own short plan for the task, kept from round to round. */
+@@ -152,6 +156,12 @@ class Pilot(
+     var speaksTelugu = true
+     private var toldNoTelugu = false
+ 
++    /** The reply language chosen in settings. */
++    var replyStyle = ReplyStyle.AUTO
++
++    /** Telugu script can't be read aloud without a Telugu voice. */
++    private fun style() = if (replyStyle == ReplyStyle.TELUGU && !speaksTelugu) ReplyStyle.AUTO else replyStyle
++
+     /** True while a task is being carried out. */
+     val busy: Boolean get() = running != null
+ 
+@@ -162,7 +172,7 @@ class Pilot(
+     private var lastSaidAt = 0L
+ 
+     private fun say(text: String) {
+-        val t = text.trim()
++        val t = ReplyStyle.say(text.trim(), style())
+         if (!talking || t.isEmpty()) return
+         // The same message again a few seconds later is noise: say it once.
+         if (t == lastSaid || (Echo.sameMessage(t, lastSaid) && now() - lastSaidAt < REPEAT_QUIET_MS)) return
+@@ -387,6 +397,8 @@ class Pilot(
+             current.problem = null
+             current.waitingFix = false
+             current.finishChecked = false
++            current.unverified = false
++            current.from = current.history.size
+             current
+         } else {
+             Mission().also {
+@@ -456,6 +468,12 @@ class Pilot(
+                 halt("Stopped")
+                 return
+             }
++            QuickCommand.REPEAT -> {
++                log("Command: $heard")
++                if (lastSaid.isNotEmpty()) speak(lastSaid)
++                release()
++                return
++            }
+             QuickCommand.QUIET -> {
+                 log("Command: $heard")
+                 say("Okay, I'll stay quiet.")
+@@ -557,11 +575,15 @@ class Pilot(
+             val recents = phone.capture(includeImage = false)
+             val clear = RecentsScreen.clearAll(recents)
+             if (clear != null) {
+-                val tap = Move.Tap(clear.id)
+-                Guard.check(tap, recents)?.let { countdown(it) }
+-                phone.perform(tap, recents)
+-                result = "Closed all apps"
+-                phone.waitQuiet()
++                Guard.check(Move.Tap(clear.id), recents)?.let { countdown(it) }
++                val now = phone.capture(includeImage = false)
++                val target = RecentsScreen.clearAll(now)
++                if (target != null) {
++                    phone.perform(Move.Tap(target.id), now)
++                    phone.waitQuiet()
++                    // Only a screen that changed shows the button did something.
++                    if (phone.capture(includeImage = false).contentPrint != now.contentPrint) result = "Closed all apps"
++                }
+             } else {
+                 log("No Clear all button on the recent apps screen. It showed: ${RecentsScreen.describe(recents)}")
+                 // Some phones have no button that the screen reader can see: swipe the cards away one by one.
+@@ -599,6 +621,8 @@ class Pilot(
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Exception) {
++            say("I couldn't close it.")
++            quickDone("No, I couldn't close the app.")
+             show(AgentStatus(Phase.ERROR, "Couldn't do that", e.message ?: ""))
+         }
+         delay(RESULT_HOLD_MS)
+@@ -628,11 +652,22 @@ class Pilot(
+     private suspend fun run(m: Mission, token: Int) {
+         try {
+             fly(m)
+-            val result = m.answer ?: m.note
+-            if (m.answer == null) say("Done.")
+-            log("Done" + if (result.isNotEmpty()) ": $result" else "")
+-            onStep("Done", result)
+-            show(AgentStatus(Phase.DONE, "Done", result))
++            if (m.unverified) {
++                // The model's own "sent" or "saved" note is dropped: nothing on screen backs it.
++                val line = "I tried, but I couldn't see that it worked. Please check."
++                m.note = ""
++                m.problem = "it couldn't be confirmed"
++                say(line)
++                log("Not confirmed")
++                onStep("Not confirmed", line)
++                show(AgentStatus(Phase.DONE, "Not confirmed", line))
++            } else {
++                val result = m.answer ?: m.note
++                if (m.answer == null) say("Done.")
++                log("Done" + if (result.isNotEmpty()) ": $result" else "")
++                onStep("Done", result)
++                show(AgentStatus(Phase.DONE, "Done", result))
++            }
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: HandBack) {
+@@ -835,7 +870,7 @@ class Pilot(
+         val request = PlanRequest(
+             goal = m.goal(), speaking = speaking, history = m.history.toList(), screen = screen,
+             apps = appsFor(m), earlier = m.before, askOnly = m.askOnly,
+-            plan = m.plan, beenHere = beenHere, allApps = allAppsIfAsked(m), alsoHeard = m.alsoHeard, englishOnly = !speaksTelugu,
++            plan = m.plan, beenHere = beenHere, allApps = allAppsIfAsked(m), alsoHeard = m.alsoHeard, englishOnly = !speaksTelugu, replyStyle = replyStyle,
+         )
+         var end = RoundEnd.LOOK_AGAIN
+         var touched = false
+@@ -877,6 +912,10 @@ class Pilot(
+                                 remember(m, move, "not accepted yet: the screen hasn't changed")
+                                 break
+                             }
++                            val last = m.history.drop(m.from).lastOrNull { acts(it.first) }?.second
++                            m.unverified = (last != null &&
++                                (last.startsWith("failed") || last.startsWith("refused") || last.contains(NOTHING_CHANGED))) ||
++                                (needsCheck(lastAct) && unchanged(screen))
+                             m.note = move.note
+                             end = RoundEnd.FINISHED
+                         }
+@@ -959,13 +998,32 @@ class Pilot(
+             log("Refused: ${MoveCodec.encode(move)} did nothing twice")
+             return false
+         }
+-        Guard.check(move, screen)?.let { countdown(it) }
++        var act = move
++        var at = screen
++        Guard.check(move, screen)?.let {
++            countdown(it)
++            // The screen may have changed while counting down: find the target again.
++            val fresh = try {
++                phone.capture(includeImage = false)
++            } catch (e: PhoneException) {
++                null
++            }
++            val followed = fresh?.let { now -> Anchor.follow(move, screen, now) }
++            if (fresh == null || followed == null) {
++                remember(m, move, "refused: the screen changed during the countdown")
++                log("Refused: the screen changed during the countdown")
++                onStep("Refused", "The screen changed during the countdown")
++                return false
++            }
++            act = followed
++            at = fresh
++        }
+         if (budget.moves >= MAX_MOVES) throw Halt("Gave up", "Stopped after $MAX_MOVES moves")
+         budget.moves++
+         show(AgentStatus(Phase.ACTING, move.label, m.hearing))
+-        val what = targetName(move, screen)
++        val what = targetName(act, at)
+         return try {
+-            phone.perform(move, screen)
++            phone.perform(act, at)
+             remember(m, move, "ok$what")
+             when (move) {
+                 is Move.Type -> m.typed = move.text
+@@ -977,13 +1035,13 @@ class Pilot(
+                 else -> Unit
+             }
+             note(move)?.let { say(it) }
+-            describe(move, screen)?.let { (step, detail) ->
++            describe(act, at)?.let { (step, detail) ->
+                 val line = if (detail.isEmpty()) step else "$step $detail"
+                 m.lastStep = line
+                 if (mission === m) m.steps.add(line)
+                 onStep(step, detail)
+             }
+-            if (move is Move.Type && move.submit) phone.waitChange(screen.fingerprint, SUBMIT_WAIT_MS)
++            if (move is Move.Type && move.submit) phone.waitChange(at.fingerprint, SUBMIT_WAIT_MS)
+             true
+         } catch (e: PhoneException) {
+             remember(m, move, "failed$what: ${e.message}")
+@@ -1077,6 +1135,7 @@ class Pilot(
+     private fun show(status: AgentStatus) {
+         if (status == lastStatus) return
+         lastStatus = status
+-        onStatus(status)
++        val s = style()
++        onStatus(status.copy(label = ReplyStyle.say(status.label, s), detail = ReplyStyle.say(status.detail, s)))
+     }
+ }
+diff --git a/app/src/main/java/com/spacejump/app/agent/QuickCommand.kt b/app/src/main/java/com/spacejump/app/agent/QuickCommand.kt
+index f7ed638..e34c286 100644
+--- a/app/src/main/java/com/spacejump/app/agent/QuickCommand.kt
++++ b/app/src/main/java/com/spacejump/app/agent/QuickCommand.kt
+@@ -1,7 +1,7 @@
+ package com.spacejump.app.agent
+ 
+ enum class QuickCommand {
+-    STOP, HOME, BACK, SCROLL_DOWN, SCROLL_UP, CLOSE_ALL, CLOSE_APP, WAIT, RESUME, NO, QUIET, TALK;
++    STOP, HOME, BACK, SCROLL_DOWN, SCROLL_UP, CLOSE_ALL, CLOSE_APP, WAIT, RESUME, NO, QUIET, TALK, REPEAT;
+ 
+     companion object {
+         private val fillers = setOf("please", "hey", "ok", "okay", "now", "just", "um", "uh", "spacejump", "bro")
+@@ -31,6 +31,7 @@ enum class QuickCommand {
+                 "talk to me", "speak", "speak up", "talk", "start talking", "unmute", "talk back", "speak to me",
+                 "voice on",
+             ),
++            REPEAT to setOf("repeat", "repeat that", "say that again", "say it again"),
+             RESUME to setOf("go on", "carry on", "continue", "keep going", "go ahead", "resume"),
+             NO to setOf("no", "no no", "not that", "not this", "wrong", "that's wrong", "that s wrong", "that is wrong", "nope"),
+         )
+@@ -48,6 +49,7 @@ enum class QuickCommand {
+             RESUME to setOf("konasaginchu", "kanivu", "continue cheyi", "kaniyi"),
+             NO to setOf("vadu", "kadu", "adi kadu", "vadu vadu", "kadu kadu", "ala kadu"),
+             QUIET to setOf("matladaku", "maatladaku", "nisabdanga undu", "matladakandi"),
++            REPEAT to setOf("mali chepu", "mali chepandi", "inkosari chepu"),
+             TALK to setOf("matladu", "matladandi", "naatho matladu", "natho matladu"),
+         )
+         private val teluguFillers = setOf("bro", "ra", "andi", "please", "plis", "konchem", "ok", "okay")
+diff --git a/app/src/main/java/com/spacejump/app/agent/ReplyStyle.kt b/app/src/main/java/com/spacejump/app/agent/ReplyStyle.kt
+new file mode 100644
+index 0000000..21d662c
+--- /dev/null
++++ b/app/src/main/java/com/spacejump/app/agent/ReplyStyle.kt
+@@ -0,0 +1,68 @@
++package com.spacejump.app.agent
++
++/** The language SpaceJump answers in, whatever language the user speaks. */
++object ReplyStyle {
++    const val AUTO = "auto"
++    const val TELUGU = "telugu"
++    const val TENGLISH = "tenglish"
++    const val ENGLISH = "english"
++
++    /** Each fixed English line, with its pure Telugu and Tenglish forms. {0} and {1} are filled in. */
++    private val lines = listOf(
++        Triple("Done.", "పూర్తయింది.", "Ayipoyindi."),
++        Triple("Done", "పూర్తయింది", "Ayipoyindi"),
++        Triple("Okay, I'll stay quiet.", "సరే, మౌనంగా ఉంటాను.", "Sare, silent ga untanu."),
++        Triple("Okay, I'll talk.", "సరే, మాట్లాడతాను.", "Sare, matladatanu."),
++        Triple("Okay, waiting.", "సరే, ఆగుతున్నాను.", "Sare, wait chestunnanu."),
++        Triple("Carrying on.", "కొనసాగిస్తున్నాను.", "Continue chestunnanu."),
++        Triple("Okay. What should I do instead?", "సరే. బదులుగా ఏం చేయాలి?", "Sare. Badulu ga em cheyali?"),
++        Triple("Closed.", "మూసేశాను.", "Close chesanu."),
++        Triple("I couldn't close it.", "దాన్ని మూయలేకపోయాను.", "Danni close cheyalekapoyanu."),
++        Triple("I tried, but I couldn't see that it worked. Please check.", "ప్రయత్నించాను, కానీ అది పని చేసినట్లు కనిపించలేదు. ఒకసారి చూడండి.", "Try chesanu, kani work ayinattu kanipinchaledu. Okasari check cheyandi."),
++        Triple("Closed all apps.", "అన్నీ మూసేశాను.", "Anni apps close chesanu."),
++        Triple("Closed {0} apps.", "{0} మూసేశాను.", "{0} apps close chesanu."),
++        Triple("I couldn't close the apps on this phone, so I only went home.", "ఈ ఫోన్‌లో మూయలేకపోయాను, మొదటి తెరకు మాత్రమే వెళ్ళాను.", "Ee phone lo apps close cheyalekapoyanu, home ki matrame vellanu."),
++        Triple("I couldn't get that done, so I stopped. Tell me another way to try.", "అది చేయలేకపోయాను, అందుకే ఆపేశాను. ఇంకో పద్ధతి చెప్పండి.", "Adi cheyalekapoyanu, anduke aapesanu. Inko way cheppandi."),
++        Triple("Your OpenRouter credits are too low, so I can't think right now.", "మీ ఖాతాలో నిల్వ తక్కువగా ఉంది, అందుకే ఇప్పుడు ఆలోచించలేను.", "Mee OpenRouter credits takkuva ga unnayi, ippudu pani cheyalenu."),
++        Triple("I couldn't reach the AI just now.", "ఇప్పుడు కృత్రిమ మేధను చేరలేకపోయాను.", "Ippudu AI ni reach avvalekapoyanu."),
++        Triple("The phone didn't let me do that.", "ఫోన్ అది చేయనివ్వలేదు.", "Phone adi cheyanivvaledu."),
++        Triple("Something went wrong.", "ఏదో పొరపాటు జరిగింది.", "Edo problem vachindi."),
++        Triple("Enter your PIN yourself. Then tell me what's next.", "రహస్య సంఖ్యను మీరే నమోదు చేయండి. తర్వాత ఏం చేయాలో చెప్పండి.", "Mee PIN meere enter cheyandi. Tarvata em cheyalo cheppandi."),
++        Triple("The screen isn't changing, so I stopped. Carry on yourself, or tell me what to try.", "తెర మారడం లేదు, అందుకే ఆపేశాను. మీరే కొనసాగించండి, లేదా ఏం చేయాలో చెప్పండి.", "Screen maaratledu, anduke aapesanu. Meere continue cheyandi, leda em cheyalo cheppandi."),
++        Triple("This screen is hidden from me, so please carry on yourself. Tell me when you're done.", "ఈ తెర నాకు కనిపించదు, మీరే కొనసాగించండి. అయిపోయాక చెప్పండి.", "Ee screen naku kanipinchadu, meere continue cheyandi. Ayyaka cheppandi."),
++        Triple("Opening {0}.", "{0} తెరుస్తున్నాను.", "{0} open chestunnanu."),
++        Triple("Searching {0} for {1}.", "{0}లో {1} వెతుకుతున్నాను.", "{0} lo {1} search chestunnanu."),
++        Triple("Putting {0} beside it.", "{0} పక్కన పెడుతున్నాను.", "{0} pakkana pedutunnanu."),
++        Triple("Entering {0}.", "{0} నమోదు చేస్తున్నాను.", "{0} enter chestunnanu."),
++        Triple("{0} in a few seconds.", "కొన్ని క్షణాల్లో ఇది చేస్తాను: {0}.", "Konni seconds lo idi chestanu: {0}."),
++        Triple("Tap \u201C{0}\u201D", "\u201C{0}\u201D నొక్కడం", "\u201C{0}\u201D tap cheyadam"),
++        Triple("Send \u201C{0}\u201D", "\u201C{0}\u201D పంపడం", "\u201C{0}\u201D send cheyadam"),
++        Triple("Close all recent apps", "అన్నీ మూయడం", "Anni apps close cheyadam"),
++        Triple("Listening", "వింటున్నాను", "Vintunnanu"),
++        Triple("Thinking", "ఆలోచిస్తున్నాను", "Alochistunnanu"),
++        Triple("Confirming", "నిర్ధారణ", "Confirm chestunnanu"),
++        Triple("Not confirmed", "నిర్ధారించలేదు", "Confirm kaledu"),
++        Triple("Cancelled", "రద్దు చేశాను", "Cancel chesanu"),
++        Triple("Stopped", "ఆపేశాను", "Aapesanu"),
++        Triple("Waiting", "ఆగుతున్నాను", "Wait chestunnanu"),
++        Triple("Your turn", "మీ వంతు", "Mee turn"),
++        Triple("Gave up", "చేయలేకపోయాను", "Cheyalekapoyanu"),
++    )
++
++    private val patterns = lines.map { line ->
++        val parts = line.first.split(Regex("\\{\\d\\}"))
++        Regex(parts.joinToString("(.+?)") { Regex.escape(it) }, RegexOption.DOT_MATCHES_ALL) to line
++    }
++
++    /** [text] in [style] when it's one of the fixed lines; anything else is returned unchanged. */
++    fun say(text: String, style: String): String {
++        if (style != TELUGU && style != TENGLISH) return text
++        for ((pattern, line) in patterns) {
++            val found = pattern.matchEntire(text) ?: continue
++            var out = if (style == TELUGU) line.second else line.third
++            found.groupValues.drop(1).forEachIndexed { i, value -> out = out.replace("{$i}", say(value, style)) }
++            return out
++        }
++        return text
++    }
++}
+diff --git a/app/src/main/java/com/spacejump/app/data/Settings.kt b/app/src/main/java/com/spacejump/app/data/Settings.kt
+index 2f0b0ec..b9a0f2f 100644
+--- a/app/src/main/java/com/spacejump/app/data/Settings.kt
++++ b/app/src/main/java/com/spacejump/app/data/Settings.kt
+@@ -70,6 +70,10 @@ class AppSettings(context: Context) {
+         get() = prefs.getString("model_backup", Models.DEFAULT_BACKUP) ?: Models.DEFAULT_BACKUP
+         set(value) = prefs.edit().putString("model_backup", value.trim()).apply()
+ 
++    var replyStyle: String
++        get() = prefs.getString("reply_style", "auto") ?: "auto"
++        set(value) = prefs.edit().putString("reply_style", value).apply()
++
+     var language: String
+         get() = prefs.getString("language", SpeechLanguage.AUTO) ?: SpeechLanguage.AUTO
+         set(value) = prefs.edit().putString("language", value.trim()).apply()
+diff --git a/app/src/main/java/com/spacejump/app/model/Brief.kt b/app/src/main/java/com/spacejump/app/model/Brief.kt
+index 0cfd910..f6ea401 100644
+--- a/app/src/main/java/com/spacejump/app/model/Brief.kt
++++ b/app/src/main/java/com/spacejump/app/model/Brief.kt
+@@ -54,7 +54,7 @@ How to work:
+ 26. Leave payments and checkout to the user. Never open a payment app, enter payment details or make a purchase. If asked, finish and ask the user to turn off SpaceJump access before paying manually.
+ 27. If an app was just opened and you see its screen, don't open it again: work with what's there.
+ 28. Speech recognition sometimes mishears. ALSO HEARD lists its other guesses for the latest sentence. If the goal's words don't fit the screen or the apps, use the guess that does ("scroll up" for "scroll update", an app name from APPS). If none fits, reply asking what they meant.
+-29. The user may speak English, Telugu, or both mixed, and Telugu may arrive in Telugu script with English app names written in it ("యూట్యూబ్" is YouTube). Understand all of these. Telugu letters can also hold plain English ("వై డిడ్ యు టేక్ థిస్" is "why did you take this"): GOAL IN LATIN LETTERS shows how it sounds. Reply in the language the user spoke: short, simple Telugu in Telugu script only when the words are Telugu, with app names in English letters; English when the words are English, whatever letters they arrived in. If VOICE says English only, always reply in English. Text you type into apps stays in the language the user asked for.
++29. The user may speak English, Telugu, or both mixed, and Telugu may arrive in Telugu script with English app names written in it ("యూట్యూబ్" is YouTube). Understand all of these. Telugu letters can also hold plain English ("వై డిడ్ యు టేక్ థిస్" is "why did you take this"): GOAL IN LATIN LETTERS shows how it sounds. Reply in the language the user spoke: short, simple Telugu in Telugu script only when the words are Telugu, with app names in English letters; English when the words are English, whatever letters they arrived in. If VOICE says English only, always reply in English. A REPLY STYLE line overrides which language to reply in. Text you type into apps stays in the language the user asked for.
+ 
+ """.trim()
+ 
+@@ -83,6 +83,11 @@ How to work:
+         req.beenHere?.let { b.append("BEEN HERE: last time on this exact screen you did ").append(it).append(", and it didn't help\n") }
+         if (Telugu.has(req.goal)) b.append("GOAL IN LATIN LETTERS: ").append(Telugu.toLatin(req.goal)).append('\n')
+         if (req.englishOnly) b.append("VOICE: English only (the phone has no Telugu voice)\n")
++        when (req.replyStyle) {
++            "telugu" -> if (!req.englishOnly) b.append("REPLY STYLE: pure Telugu in Telugu script for every reply and plan, with no English words except app and contact names\n")
++            "tenglish" -> b.append("REPLY STYLE: Tenglish for every reply and plan: casual Telugu mixed with English, written only in English letters\n")
++            "english" -> b.append("REPLY STYLE: English for every reply and plan\n")
++        }
+         if (req.alsoHeard.isNotEmpty()) b.append("ALSO HEARD: ").append(req.alsoHeard.joinToString(" | ")).append('\n')
+         if (req.allApps.isNotEmpty()) b.append("INSTALLED APPS: ").append(req.allApps.joinToString(", ")).append('\n')
+         if (req.apps.isNotEmpty()) b.append("APPS: ").append(req.apps.joinToString(", ")).append('\n')
+diff --git a/app/src/main/java/com/spacejump/app/model/Screen.kt b/app/src/main/java/com/spacejump/app/model/Screen.kt
+index 3308afa..26ff44f 100644
+--- a/app/src/main/java/com/spacejump/app/model/Screen.kt
++++ b/app/src/main/java/com/spacejump/app/model/Screen.kt
+@@ -84,4 +84,6 @@ data class PlanRequest(
+     val alsoHeard: List<String> = emptyList(),
+     /** The phone can't speak Telugu, so replies must be in English. */
+     val englishOnly: Boolean = false,
++    /** A fixed reply language chosen in settings; see ReplyStyle. */
++    val replyStyle: String = "auto",
+ )
+diff --git a/app/src/main/java/com/spacejump/app/phone/AccessibilityPhone.kt b/app/src/main/java/com/spacejump/app/phone/AccessibilityPhone.kt
+index 42fb825..30dfae2 100644
+--- a/app/src/main/java/com/spacejump/app/phone/AccessibilityPhone.kt
++++ b/app/src/main/java/com/spacejump/app/phone/AccessibilityPhone.kt
+@@ -359,7 +359,8 @@ class AccessibilityPhone(
+         } catch (e: Exception) {
+             throw PhoneException("This app didn't open its search: open it and use its search box")
+         }
+-        if (waitFor(4000) { SplitState.shows(windowsNow(), pkg) }) delay(600)
++        if (!waitFor(8000) { SplitState.shows(windowsNow(), pkg) }) throw PhoneException("The search didn't appear on screen")
++        delay(600)
+     }
+ 
+     override suspend fun closeFrontApp(selfPkg: String) {
+@@ -375,10 +376,13 @@ class AccessibilityPhone(
+             }
+             try {
+                 stroke(p, 220)
+-            } catch (e: PhoneException) {
+-                // The swipe didn't land: going home still gets the app out of the way.
++                delay(350)
++            } finally {
++                // Even when the swipe didn't land, going home gets the app out of the way.
++                global(AccessibilityService.GLOBAL_ACTION_HOME, "Home")
++                noteEvent()
+             }
+-            delay(350)
++            return
+         }
+         global(AccessibilityService.GLOBAL_ACTION_HOME, "Home")
+         noteEvent()
+@@ -439,7 +443,8 @@ class AccessibilityPhone(
+         val pkg = resolve(name)
+         checkPackage(pkg)
+         startApp(pkg, name, beside)
+-        if (waitFor(4000) { SplitState.shows(windowsNow(), pkg) }) delay(200)
++        if (!waitFor(8000) { SplitState.shows(windowsNow(), pkg) }) throw PhoneException("\"$name\" didn't appear on screen")
++        delay(200)
+     }
+ 
+     private fun frontPackage(): String = service.rootInActiveWindow?.packageName?.toString().orEmpty()
+diff --git a/app/src/main/java/com/spacejump/app/service/SpaceJumpService.kt b/app/src/main/java/com/spacejump/app/service/SpaceJumpService.kt
+index 3543dec..71d3352 100644
+--- a/app/src/main/java/com/spacejump/app/service/SpaceJumpService.kt
++++ b/app/src/main/java/com/spacejump/app/service/SpaceJumpService.kt
+@@ -183,6 +183,7 @@ class SpaceJumpService : AccessibilityService() {
+             onStep = { what, detail -> SessionBus.step(what, detail) },
+             speak = { text -> voice.say(text) },
+         )
++        agent.replyStyle = settings.replyStyle
+         pilot = agent
+ 
+         val activity = SessionActivity(SystemClock.elapsedRealtime())
+diff --git a/app/src/main/java/com/spacejump/app/ui/Names.kt b/app/src/main/java/com/spacejump/app/ui/Names.kt
+index 1809443..69481ad 100644
+--- a/app/src/main/java/com/spacejump/app/ui/Names.kt
++++ b/app/src/main/java/com/spacejump/app/ui/Names.kt
+@@ -35,5 +35,12 @@ object Names {
+         "te-IN" to "English words mixed in are fine",
+     )
+ 
++    val replyStyles = linkedMapOf(
++        "auto" to "Same as I speak",
++        "telugu" to "Pure Telugu (తెలుగు)",
++        "tenglish" to "Tenglish",
++        "english" to "English",
++    )
++
+     fun language(code: String): String = languages[code] ?: code
+ }
+diff --git a/app/src/main/java/com/spacejump/app/ui/SettingsActivity.kt b/app/src/main/java/com/spacejump/app/ui/SettingsActivity.kt
+index 1347f73..244123e 100644
+--- a/app/src/main/java/com/spacejump/app/ui/SettingsActivity.kt
++++ b/app/src/main/java/com/spacejump/app/ui/SettingsActivity.kt
+@@ -105,6 +105,7 @@ class SettingsActivity : AppCompatActivity() {
+         modelRows.addView(row("Main", Names.model(settings.primaryModel)) { pickModel(main = true) })
+         modelRows.addView(row("Backup", Names.model(settings.fallbackModel)) { pickModel(main = false) })
+         modelRows.addView(row("Speech language", Names.language(settings.language)) { pickLanguage() })
++        modelRows.addView(row("Reply language", Names.replyStyles[settings.replyStyle] ?: "Same as I speak") { pickReplyStyle() })
+ 
+         helpRows.removeAllViews()
+         helpRows.addView(row("Session log", "For bug reports") { showLog() })
+@@ -250,6 +251,19 @@ class SettingsActivity : AppCompatActivity() {
+             .show()
+     }
+ 
++    private fun pickReplyStyle() {
++        val codes = Names.replyStyles.keys.toList()
++        MaterialAlertDialogBuilder(this)
++            .setTitle("Reply language")
++            .setSingleChoiceItems(Names.replyStyles.values.toTypedArray<CharSequence>(), codes.indexOf(settings.replyStyle).coerceAtLeast(0)) { dialog, which ->
++                settings.replyStyle = codes[which]
++                dialog.dismiss()
++                render()
++            }
++            .setNegativeButton("Cancel", null)
++            .show()
++    }
++
+     private fun showLog() {
+         val text = SessionBus.log.value.joinToString("\n").ifEmpty { "Nothing yet. Start a session first." }
+         val view = TextView(this).apply {
+diff --git a/app/src/test/java/com/spacejump/app/CheckerTest.kt b/app/src/test/java/com/spacejump/app/CheckerTest.kt
+new file mode 100644
+index 0000000..51d70c5
+--- /dev/null
++++ b/app/src/test/java/com/spacejump/app/CheckerTest.kt
+@@ -0,0 +1,128 @@
++package com.spacejump.app
++
++import com.spacejump.app.agent.Guard
++import com.spacejump.app.agent.Pilot
++import com.spacejump.app.agent.QuickCommand
++import com.spacejump.app.agent.ReplyStyle
++import com.spacejump.app.model.Element
++import com.spacejump.app.model.Move
++import com.spacejump.app.model.PlanRequest
++import com.spacejump.app.model.Planner
++import com.spacejump.app.model.Screen
++import com.spacejump.app.phone.PhoneControl
++import com.spacejump.app.phone.PhoneException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.runBlocking
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** The agent must not claim what it didn't see, or tap what the user wasn't warned about. */
++class CheckerTest {
++    private fun button(id: Int, name: String) =
++        Element(id, "button", name, "", 0, 100 * id, 500, 100 * id + 90, editable = false, toggle = false)
++
++    private class Phone(var buttons: List<Element>, val failClose: Boolean = false) : PhoneControl {
++        val tapped = mutableListOf<String>()
++        private var shots = 0L
++        override suspend fun capture(includeImage: Boolean) = Screen(
++            1000, 2000, buttons + listOf(
++                Element(8, "text", "Notes", "", 0, 1500, 500, 1590, false, false),
++                Element(9, "text", "Today", "", 0, 1600, 500, 1690, false, false),
++            ), "Notes (n)", "n", false, null, ++shots,
++        )
++        override suspend fun perform(move: Move, screen: Screen) {
++            if (move is Move.Tap) tapped.add(screen.element(move.id)!!.name)
++        }
++        override suspend fun closeFrontApp(selfPkg: String) {
++            if (failClose) throw PhoneException("The swipe didn't land")
++        }
++        override suspend fun fingerprint() = capture(false).fingerprint
++        override suspend fun waitQuiet() = Unit
++    }
++
++    private fun session(phone: Phone, script: (PlanRequest) -> List<Move>, body: suspend (Pilot, List<String>, List<String>) -> Unit) = runBlocking {
++        val scope = CoroutineScope(coroutineContext + SupervisorJob())
++        val logs = mutableListOf<String>()
++        val spoken = mutableListOf<String>()
++        val planner = object : Planner {
++            override val name = "script"
++            override suspend fun plan(request: PlanRequest, onMove: suspend (Move) -> Unit) = script(request).forEach { onMove(it) }
++        }
++        val pilot = Pilot(phone, planner, scope, {}, { logs.add(it) }, "self",
++            clock = { System.nanoTime() / 1_000_000 }, speak = { spoken.add(it) })
++        try { body(pilot, logs, spoken) } finally { pilot.shutdown(); scope.cancel() }
++    }
++
++    private suspend fun until(test: () -> Boolean) { repeat(800) { if (test()) return; delay(10) } }
++
++    @Test fun finishAfterATapThatChangedNothingIsNotCalledDone() {
++        val phone = Phone(listOf(button(1, "Save")))
++        session(phone, { r -> if (r.history.isEmpty()) listOf(Move.Tap(1), Move.Finish("Saved your note")) else listOf(Move.Finish("Saved your note")) }) { p, logs, spoken ->
++            p.onHeard("save the note", true)
++            until { logs.any { it.startsWith("Done") || it.startsWith("Not confirmed") } }
++            assertFalse(spoken.toString(), "Done." in spoken)
++            assertFalse(logs.toString(), logs.any { it.startsWith("Done") })
++        }
++    }
++
++    @Test fun aButtonThatMovedDuringTheCountdownIsTappedWhereItIsNow() {
++        val phone = Phone(listOf(button(1, "Delete"), button(2, "Keep")))
++        session(phone, { r -> if (r.history.isEmpty()) listOf(Move.Tap(1)) else listOf(Move.Finish("ok")) }) { p, _, spoken ->
++            p.onHeard("delete it", true)
++            until { spoken.any { it.contains("in a few seconds") } }
++            phone.buttons = listOf(button(1, "Keep")) // Delete is gone, its id now means Keep
++            delay(4600)
++            assertEquals(emptyList<String>(), phone.tapped)
++        }
++    }
++
++    @Test fun aFailedCloseIsNotCalledClosed() {
++        session(Phone(emptyList(), failClose = true), { emptyList() }) { p, _, spoken ->
++            p.onHeard("close this app", true)
++            until { spoken.isNotEmpty() }
++            assertFalse(spoken.toString(), "Closed." in spoken)
++            assertTrue(spoken.toString(), spoken.isNotEmpty())
++        }
++    }
++
++    @Test fun clearAllThatDidNothingIsNotCalledClosed() {
++        val phone = Phone(listOf(button(1, "Clear all")))
++        session(phone, { emptyList() }) { p, logs, spoken ->
++            p.onHeard("close all apps", true)
++            until { logs.any { it.startsWith("Done") } }
++            assertFalse(spoken.toString(), "Closed all apps." in spoken)
++        }
++    }
++
++    @Test fun teluguSendAndDeleteButtonsGetTheCountdown() {
++        for (name in listOf("పంపండి", "పంపు", "తొలగించు", "డిలీట్ చేయి", "కాల్ చేయి")) {
++            val s = Screen(1000, 2000, listOf(button(1, name)), "Chat (c)", "c", false, null, 1)
++            assertNotNull(name, Guard.check(Move.Tap(1), s))
++        }
++    }
++
++    @Test fun replyStylesTranslateFixedLines() {
++        assertEquals("YouTube తెరుస్తున్నాను.", ReplyStyle.say("Opening YouTube.", ReplyStyle.TELUGU))
++        assertEquals("YouTube open chestunnanu.", ReplyStyle.say("Opening YouTube.", ReplyStyle.TENGLISH))
++        assertEquals("Opening YouTube.", ReplyStyle.say("Opening YouTube.", ReplyStyle.AUTO))
++        assertEquals("పూర్తయింది.", ReplyStyle.say("Done.", ReplyStyle.TELUGU))
++        val countdown = ReplyStyle.say("Tap \u201CDelete\u201D in a few seconds.", ReplyStyle.TELUGU)
++        assertTrue(countdown, "నొక్కడం" in countdown && "seconds" !in countdown)
++    }
++
++    @Test fun repeatIsUnderstoodInThreeWays() {
++        for (said in listOf("say that again", "malli cheppu", "మళ్ళీ చెప్పు"))
++            assertEquals(said, QuickCommand.REPEAT, QuickCommand.match(said))
++    }
++
++    @Test fun aLongButtonNameStillGetsTheCountdown() {
++        val s = Screen(1000, 2000, listOf(button(1, "Delete this chat and all of its messages for everyone")), "Chat (c)", "c", false, null, 1)
++        assertNotNull(Guard.check(Move.Tap(1), s))
++    }
++}
